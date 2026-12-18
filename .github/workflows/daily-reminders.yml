@@ -1,9 +1,34 @@
 name: Daily Reminder Emails
 
-# Runs every morning ~07:00 IST. GitHub cron is UTC; 07:00 IST = 01:30 UTC.
+# Delivers the daily reminders early in the IST morning.
+#
+# GitHub runs scheduled jobs on a best-effort basis and delays them heavily under
+# load. A single 01:30 UTC cron was arriving a median of ~6 hours late (worst case
+# 21.7 h), and twice — 2 Dec and 15 Dec 2026 — the run slipped past 18:30 UTC, which
+# is already the NEXT day in IST. The engine computes touches for whatever IST date
+# it wakes up on, so those two calendar days were never processed at all and no run
+# failed to signal it.
+#
+# Fix: fire several times across the early IST hours. The sent-log is keyed on
+# (send_date, task_id, touch_type), so the FIRST run of an IST day sends everything
+# and every later run that day finds the entries already present and sends nothing.
+# Running more often therefore costs nothing but makes a skipped day far less likely:
+# every cron below would have to be delayed past 18:30 UTC for a day to be lost.
+#
+#   cron (UTC)       on-time arrival (IST)    delay budget before the IST day rolls over
+#   11 23 * * *      04:41                    19 h 19 m
+#   47 0  * * *      06:17                    17 h 43 m
+#   23 2  * * *      07:53                    16 h 07 m
+#   53 4  * * *      10:23                    13 h 37 m
+#
+# Minutes are deliberately off the hour and half-hour — those slots are the most
+# congested on GitHub's scheduler and the most delayed.
 on:
   schedule:
-    - cron: "30 1 * * *"
+    - cron: "11 23 * * *"
+    - cron: "47 0 * * *"
+    - cron: "23 2 * * *"
+    - cron: "53 4 * * *"
   workflow_dispatch:      # allow manual runs (still respects DRY_RUN)
     inputs:
       dry_run:
@@ -46,7 +71,13 @@ jobs:
           git config user.email "info@pharchem.in"
           git add sent-log/ data/dry-run-logs/ || true
           if ! git diff --cached --quiet; then
-            git commit -m "reminder run $(date -u +%Y-%m-%d): update sent-log"
+            # Date the commit in IST so it matches the send_date the engine recorded;
+            # the early crons run the previous UTC day, so date -u would disagree.
+            git commit -m "reminder run $(TZ=Asia/Kolkata date +%Y-%m-%d): update sent-log"
+            # Several runs a day now touch this file. Rebase onto whatever landed
+            # since checkout so a push can never be rejected and lose the record —
+            # an unrecorded send is what would cause a duplicate email tomorrow.
+            git pull --rebase --autostash
             git push
           else
             echo "No sent-log changes to commit."
