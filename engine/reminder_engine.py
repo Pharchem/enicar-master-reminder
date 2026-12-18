@@ -435,6 +435,54 @@ def append_sentlog(path: Path, entries: list[tuple[str, str, str]], tz: str) -> 
 
 
 # --------------------------------------------------------------------------- #
+# Catch-up high-water mark
+# --------------------------------------------------------------------------- #
+# The engine computes touches for whatever IST date it happens to wake up on.
+# GitHub delays scheduled runs, and a run that slips past 18:30 UTC has already
+# crossed into the NEXT IST day — so the day it skipped is never processed by
+# anything, and no run fails to signal it. 2 Dec and 15 Dec 2026 were both lost
+# exactly this way. Spreading the cron makes that unlikely; recording how far we
+# have got makes it impossible, because the next run fills in whatever is owed.
+#
+# The mark is the last IST date FULLY processed. It lives beside the sent-log so
+# the workflow's existing `git add sent-log/` persists it, and so a --sent-log
+# override in testing redirects it too and can never disturb production state.
+MARK_NAME = "last_processed.txt"
+
+
+def mark_path(sentlog_path: Path) -> Path:
+    return sentlog_path.parent / MARK_NAME
+
+
+def read_mark(path: Path) -> date | None:
+    if not path.exists():
+        return None
+    return parse_iso(path.read_text().strip())
+
+
+def write_mark(path: Path, d: date) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(d.isoformat() + "\n")
+
+
+def pending_dates(mark: date | None, today: date,
+                  max_days: int) -> tuple[list[date], int]:
+    """IST dates still owed, oldest first, and how many the cap discarded.
+
+    No mark — a first run, or the file was lost — means today only. We never
+    replay history we cannot prove was missed. The cap is the other guard: if the
+    mark is stale by months, catching all of it up at once would bury everyone in
+    backdated mail, so only the most recent `max_days` are sent and the rest are
+    reported loudly."""
+    if mark is None or mark >= today:
+        return [today], 0
+    days = [mark + timedelta(days=i) for i in range(1, (today - mark).days + 1)]
+    if len(days) > max_days:
+        return days[-max_days:], len(days) - max_days
+    return days, 0
+
+
+# --------------------------------------------------------------------------- #
 # Recipients & message building
 # --------------------------------------------------------------------------- #
 def recipients_for(cfg: dict, dept: str, critical: bool, sop: bool = False) -> tuple[list[str], list[str]]:
@@ -634,7 +682,8 @@ def send_smtp(cfg: dict, msg: dict) -> None:
 # --------------------------------------------------------------------------- #
 def run(as_of: date | None = None, dry_run: bool | None = None,
         config_path: Path = DEFAULT_CONFIG, sentlog_path: Path | None = None,
-        quiet: bool = False, rows_override: list[dict] | None = None) -> dict:
+        quiet: bool = False, rows_override: list[dict] | None = None,
+        catchup_label: str = "") -> dict:
     cfg = load_config(config_path)
     tz = cfg.get("timezone", "Asia/Kolkata")
     nag_n = int(cfg.get("nag_interval_days", 3))
@@ -659,6 +708,11 @@ def run(as_of: date | None = None, dry_run: bool | None = None,
     fresh = [t for t in touches
              if (today.isoformat(), t.task_id, t.touch_type) not in seen]
     messages = build_messages(cfg, fresh, today)
+    # A digest for a date that is not today is a late delivery. Say so in the
+    # subject rather than letting it read as if it were this morning's list.
+    if catchup_label:
+        for m in messages:
+            m["subject"] = catchup_label + m["subject"]
 
     logdir = ROOT / "data" / "dry-run-logs"
     logdir.mkdir(parents=True, exist_ok=True)
@@ -696,6 +750,45 @@ def run(as_of: date | None = None, dry_run: bool | None = None,
     return summary
 
 
+def run_daily(dry_run: bool | None = None, config_path: Path = DEFAULT_CONFIG,
+              sentlog_path: Path | None = None, quiet: bool = False) -> list[dict]:
+    """Process every IST date still owed, oldest first, and record progress.
+
+    This is what the scheduled job calls. run() stays a pure single-day function
+    so it remains easy to reason about and to test with --as-of."""
+    cfg = load_config(config_path)
+    tz = cfg.get("timezone", "Asia/Kolkata")
+    if sentlog_path is None:
+        sentlog_path = ROOT / "sent-log" / "sent_log.csv"
+    if dry_run is None:
+        dry_run = os.environ.get("DRY_RUN", str(cfg.get("dry_run_default", True))).lower() != "false"
+
+    today = today_ist(tz)
+    mp = mark_path(sentlog_path)
+    mark = read_mark(mp)
+    days, dropped = pending_dates(mark, today, int(cfg.get("catchup_max_days", 7)))
+
+    if dropped:
+        print(f"[WARN] last processed {mark}; {dropped} older IST day(s) fall outside "
+              f"the catch-up window and will NOT be sent.", file=sys.stderr)
+    if len(days) > 1:
+        print(f"[CATCH-UP] {len(days)} IST day(s) owed since {mark}: "
+              f"{days[0].isoformat()} .. {days[-1].isoformat()}")
+
+    summaries = []
+    for d in days:
+        label = "" if d == today else f"[{d.strftime('%d %b').lstrip('0')}] "
+        summaries.append(run(as_of=d, dry_run=dry_run, config_path=config_path,
+                             sentlog_path=sentlog_path, quiet=quiet,
+                             catchup_label=label))
+        # Advance the mark after each date, so a failure part-way through a
+        # catch-up keeps the progress already made instead of repeating it. A dry
+        # run delivered nothing, so it must never advance the mark.
+        if not dry_run:
+            write_mark(mp, d)
+    return summaries
+
+
 def _count(touches, keyfn) -> dict:
     d: dict[str, int] = {}
     for t in touches:
@@ -708,12 +801,19 @@ def main():
     ap.add_argument("--as-of", help="Run as of this date (YYYY-MM-DD), IST. Default: today.")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--sent-log", help="Override sent-log path.")
+    ap.add_argument("--no-catchup", action="store_true",
+                    help="Process only today; do not fill in any missed days.")
     args = ap.parse_args()
     as_of = parse_iso(args.as_of) if args.as_of else None
     if args.as_of and as_of is None:
         raise SystemExit(f"Bad --as-of date: {args.as_of}")
-    run(as_of=as_of, config_path=Path(args.config),
-        sentlog_path=Path(args.sent_log) if args.sent_log else None)
+    sl = Path(args.sent_log) if args.sent_log else None
+    if as_of or args.no_catchup:
+        # An explicit date is a simulation or a manual replay: it processes that
+        # one date and deliberately leaves the high-water mark untouched.
+        run(as_of=as_of, config_path=Path(args.config), sentlog_path=sl)
+    else:
+        run_daily(config_path=Path(args.config), sentlog_path=sl)
 
 
 if __name__ == "__main__":

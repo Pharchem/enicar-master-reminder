@@ -71,6 +71,15 @@ report_grace_days: 10               # report_due_date = due_date + 10 (informati
                                     # the register column is authoritative)
 nag_interval_days: 3                # status/nag + escalation repeat interval
 
+# ---- Catch-up ----------------------------------------------------------------
+# The engine records the last IST date it fully processed in
+# sent-log/last_processed.txt and fills in any gap on the next run, so a delayed
+# or missed job can no longer lose a whole day of reminders. This caps how far
+# back it will reach: if the mark is staler than this (the file was lost, or the
+# job was off for weeks) only the most recent days are sent and the rest are
+# reported as skipped, rather than burying everyone in backdated mail.
+catchup_max_days: 7
+
 # ---- SMTP (Gmail app password) ----------------------------------------------
 # Credentials come ONLY from env / GitHub secrets: MAIL_USERNAME, MAIL_APP_PASSWORD.
 smtp_host: "smtp.gmail.com"
