@@ -146,6 +146,8 @@ def handle(params: dict) -> dict:
         if hit["report_status"].lower() == "done":
             return {"ok": False, "error": "report is marked done — undo the report first"}
         reason = params.get("reason", [""])[0].strip()
+        if not reason:
+            return {"ok": False, "error": "a reason is required to undo a tick"}
         hit["action_done_date"] = ""
         hit["action_status"] = "pending"
         audit(task_id, dept, "untick_action", "action_status", "done", "pending", reason, "dashboard", operator)
@@ -153,6 +155,8 @@ def handle(params: dict) -> dict:
         if hit["report_status"].lower() != "done":
             return {"ok": True, "noop": True, "message": "report is not marked done"}
         reason = params.get("reason", [""])[0].strip()
+        if not reason:
+            return {"ok": False, "error": "a reason is required to undo a report"}
         hit["report_done_date"] = ""
         hit["report_status"] = "pending"
         audit(task_id, dept, "untick_report", "report_status", "done", "pending", reason, "dashboard", operator)

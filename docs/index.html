@@ -656,8 +656,9 @@ async function onAction(btn){
 
   if(act==="untick_action" || act==="untick_report"){
     const what = act==="untick_action" ? "'action done'" : "the completed report";
-    const reason = prompt("Undo "+what+" — optional reason (recorded in the audit log):","");
+    const reason = prompt("Undo "+what+" — reason (required, recorded in the audit log):","");
     if(reason===null) return;                      // cancelled
+    if(!reason.trim()){ toast("A reason is required to undo — it goes to the audit log.","bad"); return; }
     rowEl&&rowEl.classList.add("saving");
     try{
       await postWB({action:act,task_id:id,reason:reason.trim()});

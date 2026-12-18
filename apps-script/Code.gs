@@ -187,6 +187,11 @@ function doPost(e) {
         return json_({ ok: false, error: 'report is marked done — undo the report first' });
       }
       var uaReason = String(p.reason || '').trim();
+      // Reversing a completion is a GMP record change: it must say why, exactly
+      // as reschedule and decommission already do.
+      if (!uaReason) {
+        return json_({ ok: false, error: 'a reason is required to undo a tick' });
+      }
       setCell('action_done_date', '');
       setCell('action_status', 'pending');
       audit_(ss, taskId, dept, 'untick_action', 'action_status', 'done', 'pending',
@@ -199,6 +204,9 @@ function doPost(e) {
         return json_({ ok: true, noop: true, message: 'report is not marked done' });
       }
       var urReason = String(p.reason || '').trim();
+      if (!urReason) {
+        return json_({ ok: false, error: 'a reason is required to undo a report' });
+      }
       setCell('report_done_date', '');
       setCell('report_status', 'pending');
       // report_link is left in place — it stays part of the record
