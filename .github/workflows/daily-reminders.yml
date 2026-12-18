@@ -42,6 +42,7 @@ concurrency:
 
 permissions:
   contents: write          # to commit the updated sent-log
+  issues: write            # to raise a failure alert that does not depend on SMTP
 
 jobs:
   send:
@@ -81,4 +82,53 @@ jobs:
             git push
           else
             echo "No sent-log changes to commit."
+          fi
+
+      # ---- Failure alerting ------------------------------------------------
+      # A failed run used to tell nobody: the job reported failure to GitHub and
+      # stopped there, which is why the three-day Gmail outage in August 2026 was
+      # only found by hand afterwards. Both steps below run only on failure, and
+      # both are continue-on-error so a problem raising the alarm can never mask
+      # or overwrite the original failure.
+      - name: Email the director on failure
+        if: failure()
+        continue-on-error: true
+        env:
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+        run: python engine/alert_failure.py
+
+      # The email above cannot get through when SMTP is itself what broke — which
+      # is exactly what happened in August. This backstop uses the Actions token
+      # instead, so it is independent of the mail path. GitHub emails the repo
+      # watchers when an issue is opened or commented on. One issue is reused for
+      # a run of consecutive failures rather than opening a fresh one each day.
+      - name: Raise a GitHub issue on failure
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          WHEN="$(TZ=Asia/Kolkata date '+%d %b %Y, %H:%M') IST"
+          gh label create reminder-failure --color B60205 \
+            --description "The daily reminder job failed" --force
+          EXISTING="$(gh issue list --label reminder-failure --state open \
+                        --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" \
+              --body "Failed again on ${WHEN}. No reminders went out on that run. ${RUN_URL}"
+          else
+            gh issue create --title "Daily reminder job is failing" \
+              --label reminder-failure \
+              --body "$(printf '%s\n' \
+                "The daily reminder job failed on ${WHEN}. No reminder emails went out on that run." \
+                "" \
+                "The next successful run sends the missed days automatically, oldest first, up to catchup_max_days (7). A single failure therefore costs nothing if it is fixed within a week." \
+                "" \
+                "Check the Gmail app password first — a rejected MAIL_APP_PASSWORD is the only failure this system has had." \
+                "" \
+                "Run log: ${RUN_URL}" \
+                "" \
+                "Close this issue once the job is sending again; a later failure will open a fresh one.")"
           fi
